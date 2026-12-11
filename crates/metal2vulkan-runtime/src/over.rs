@@ -346,7 +346,14 @@ impl Overs {
         // Comparing with the backing extent also rules out a smaller view.
         // Preserve pitch padding by retaining the exact same copy-back regions.
         let replaces = replace == Some([copy.kind.width, copy.kind.height])
-            && copy.kind.cause == crate::counters::OverCause::HostMemory
+            // A shared buffer can be imported directly or allocated by the
+            // runtime. The latter also needs a copied image when the format
+            // lacks the linear tiling features required by the guest.
+            && matches!(
+                copy.kind.cause,
+                crate::counters::OverCause::HostMemory
+                    | crate::counters::OverCause::LinearFeatures
+            )
             && copy.aspects == vk::ImageAspectFlags::COLOR
             && copy.shared
             && !copy.exported;

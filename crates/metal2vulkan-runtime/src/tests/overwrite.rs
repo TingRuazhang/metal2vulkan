@@ -1,4 +1,4 @@
-//! Exercise actual host imports with padded rows. Each case ends at command-buffer
+//! Exercise both kinds of shared memory with padded rows. Each case ends at command-buffer
 //! completion, so changing the host bytes between cases is legal. A skipped write-back,
 //! a missed partial read or a copy that touches pitch padding must all be observable.
 
@@ -28,37 +28,80 @@ enum Operation {
 /// Print timings for manual A/B measurements without asserting on clock speed.
 #[test]
 fn shared_color_overwrites_preserve_texels_and_padding() {
-    each_device("shared_color_overwrite", |name, _, device| {
-        let Some(&(_, alignment)) = device.core().imports.host.as_ref() else {
-            println!("shared_color_overwrite: {name}: host imports unavailable");
-            return;
-        };
+    exercise(true);
+}
+
+/// The same operations on runtime-owned Shared pages also exercise the fallback
+/// for a device without linear colour attachment support.
+#[test]
+fn allocated_shared_color_overwrites_preserve_texels_and_padding() {
+    exercise(false);
+}
+
+fn exercise(imported: bool) {
+    let label = if imported {
+        "host_overwrite"
+    } else {
+        "allocated_overwrite"
+    };
+    each_device(label, |name, _, device| {
         const WIDTH: u32 = 2048;
         const HEIGHT: u32 = 1280;
         const ROW: u64 = WIDTH as u64 * 4;
         const ROUNDS: usize = 36;
         let format = PixelFormat::RGBA8Unorm;
-        let stride = device.minimum_linear_texture_alignment(format).expect("pitch");
+        let stride = device
+            .minimum_linear_texture_alignment(format)
+            .expect("pitch");
         let pitch = (ROW + 1).next_multiple_of(stride);
-        let len = (pitch * u64::from(HEIGHT)).next_multiple_of(alignment);
-        let (pointer, mapping) = host_memory(len, alignment);
-        let (release, released) = releasing();
-        // SAFETY: the mapping spans len bytes and survives until the release below.
-        let (import, _) = unsafe { device.import_host_memory(pointer, len, release) }
-            .expect("host import");
-        let buffer = device.new_buffer(import.id, 0, len, None).expect("host buffer");
+        let mut len = pitch * u64::from(HEIGHT);
+        let mut held = None;
+        let storage = if imported {
+            let Some(&(_, alignment)) = device.core().imports.host.as_ref() else {
+                println!("{label}: {name}: host imports unavailable");
+                return;
+            };
+            len = len.next_multiple_of(alignment);
+            let (pointer, mapping) = host_memory(len, alignment);
+            let (release, released) = releasing();
+            held = Some((mapping, released));
+            // SAFETY: the mapping spans len bytes and survives until release below.
+            unsafe { device.import_host_memory(pointer, len, release) }
+                .expect("host import")
+                .0
+        } else {
+            device
+                .take_block(MemoryClass::Shared, len)
+                .expect("shared storage")
+        };
+        let buffer = device
+            .new_buffer(storage.id, 0, len, None)
+            .expect("host buffer");
+        let pointer = buffer.contents().expect("host mapping");
         let first = IndexClass::Texture.range().start;
-        device.grant_indices(IndexClass::Texture, first, 1).expect("grant");
+        device
+            .grant_indices(IndexClass::Texture, first, 1)
+            .expect("grant");
         let mut d = TextureDescriptor::new(TextureType::Type2D, format, WIDTH, HEIGHT);
-        d.usage = TextureUsage::RENDER_TARGET;
-        let target = buffer.new_texture(&d, Some(first), 0, pitch).expect("target");
-        let copied = target.copied_over().is_some();
+        d.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+        let target = buffer
+            .new_texture(&d, Some(first), 0, pitch)
+            .expect("target");
+        let reason = target.copied_over().map(|(_, copy)| copy.kind.cause);
+        let copied = reason.is_some();
+        let eligible = matches!(
+            reason,
+            Some(crate::OverCause::HostMemory | crate::OverCause::LinearFeatures)
+        );
+        println!("storage={label} cause={reason:?}");
         let queue = device.new_command_queue(4).expect("queue");
         let counters = device.counters();
 
         // A private buffer and an ordinary texture provide two independent sources.
         let bytes = ROW * u64::from(HEIGHT);
-        let block = device.take_block(MemoryClass::Private, bytes).expect("storage");
+        let block = device
+            .take_block(MemoryClass::Private, bytes)
+            .expect("storage");
         let src = device.new_buffer(block.id, 0, bytes, None).expect("source");
         d.storage_mode = StorageMode::Shared;
         let image = device.new_texture_for_views(&d).expect("source image");
@@ -69,13 +112,20 @@ fn shared_color_overwrites_preserve_texels_and_padding() {
             fill.end_encoding();
             let mut clear = pass(&image, None);
             clear.color_attachments[0].clear_color = ClearColor::new(0.0, 0.0, 0.0, 0.0);
-            init.render_command_encoder(&clear).expect("initial clear").end_encoding();
+            init.render_command_encoder(&clear)
+                .expect("initial clear")
+                .end_encoding();
             run(name, &init);
         }
 
         for op in [
-            Operation::Clear, Operation::Upload, Operation::Blit, Operation::Load,
-            Operation::PartialClear, Operation::PartialUpload, Operation::PartialBlit,
+            Operation::Clear,
+            Operation::Upload,
+            Operation::Blit,
+            Operation::Load,
+            Operation::PartialClear,
+            Operation::PartialUpload,
+            Operation::PartialBlit,
         ] {
             let (wide, value) = match op {
                 Operation::Clear => (WIDTH, 255),
@@ -99,17 +149,25 @@ fn shared_color_overwrites_preserve_texels_and_padding() {
                         if matches!(op, Operation::Load) {
                             color.load_action = LoadAction::Load;
                         }
-                        cb.render_command_encoder(&desc).expect("pass").end_encoding();
+                        cb.render_command_encoder(&desc)
+                            .expect("pass")
+                            .end_encoding();
                     }
                     Operation::Upload | Operation::PartialUpload => {
-                        let layout = BufferLayout { offset: 0, bytes_per_row: ROW, bytes_per_image: 0 };
+                        let layout = BufferLayout {
+                            offset: 0,
+                            bytes_per_row: ROW,
+                            bytes_per_image: 0,
+                        };
                         let mut enc = cb.blit_command_encoder().expect("upload");
-                        enc.copy_from_buffer(&src, layout, size, &target, zero).expect("buffer copy");
+                        enc.copy_from_buffer(&src, layout, size, &target, zero)
+                            .expect("buffer copy");
                         enc.end_encoding();
                     }
                     Operation::Blit | Operation::PartialBlit => {
                         let mut enc = cb.blit_command_encoder().expect("blit");
-                        enc.copy_from_texture(&image, zero, size, &target, zero).expect("image copy");
+                        enc.copy_from_texture(&image, zero, size, &target, zero)
+                            .expect("image copy");
                         enc.end_encoding();
                     }
                 }
@@ -128,25 +186,27 @@ fn shared_color_overwrites_preserve_texels_and_padding() {
                 *t = start.elapsed().as_nanos();
             }
             let after = counters.metrics();
-            let copies = (after.over_copies_host_memory - before.over_copies_host_memory) / ROUNDS as u64;
-            let traffic = (after.over_copy_bytes_host_memory - before.over_copy_bytes_host_memory) / ROUNDS as u64;
-            // The imported image must always write back. Exactly one leading
+            let copies = (after.over_copies - before.over_copies) / ROUNDS as u64;
+            let traffic = (after.over_copy_bytes - before.over_copy_bytes) / ROUNDS as u64;
+            // A copied image must always write back. Exactly one leading
             // upload may disappear, and only for a full replacement. An in-place
             // image never needs either transfer during a submission.
             let expected = if !copied {
                 0
-            } else if matches!(op, Operation::Clear | Operation::Upload | Operation::Blit) {
+            } else if eligible
+                && matches!(op, Operation::Clear | Operation::Upload | Operation::Blit)
+            {
                 1
             } else {
                 2
             };
             assert_eq!(
-                after.over_copies_host_memory - before.over_copies_host_memory,
+                after.over_copies - before.over_copies,
                 expected * ROUNDS as u64,
                 "{name}: {op:?} copy count"
             );
             assert_eq!(
-                after.over_copy_bytes_host_memory - before.over_copy_bytes_host_memory,
+                after.over_copy_bytes - before.over_copy_bytes,
                 expected * bytes * ROUNDS as u64,
                 "{name}: {op:?} byte count"
             );
@@ -158,13 +218,23 @@ fn shared_color_overwrites_preserve_texels_and_padding() {
             let data = unsafe { std::slice::from_raw_parts(pointer.as_ptr(), len as usize) };
             let line = wide as usize * 4;
             for row in data[..pitch as usize * HEIGHT as usize].chunks_exact(pitch as usize) {
-                assert!(row[..line].iter().all(|&x| x == value), "{name}: {op:?} output");
-                assert!(row[line..].iter().all(|&x| x == 0x37), "{name}: {op:?} preserved");
+                assert!(
+                    row[..line].iter().all(|&x| x == value),
+                    "{name}: {op:?} output"
+                );
+                assert!(
+                    row[line..].iter().all(|&x| x == 0x37),
+                    "{name}: {op:?} preserved"
+                );
             }
-            assert!(data[pitch as usize * HEIGHT as usize..].iter().all(|&x| x == 0x37));
+            assert!(data[pitch as usize * HEIGHT as usize..]
+                .iter()
+                .all(|&x| x == 0x37));
         }
-        drop((image, src, block, target, buffer, import, queue));
-        wait_until(&device, "host release", || released.load(Ordering::SeqCst));
-        free(mapping);
+        drop((image, src, block, target, buffer, storage, queue));
+        if let Some((mapping, released)) = held {
+            wait_until(&device, "host release", || released.load(Ordering::SeqCst));
+            free(mapping);
+        }
     });
 }
