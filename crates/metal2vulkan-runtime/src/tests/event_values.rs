@@ -117,9 +117,8 @@ fn a_restored_value_does_not_advance_the_semaphore() {
     each_device("event_restored_value", |name, _, device| {
         let event = device.new_event().expect("an event");
         let saved = 1 << 40;
-        event
-            .restore_signaled_value(saved)
-            .expect("restore the event");
+        // This revision restores in place. Check the value and semaphore separately below.
+        event.restore_signaled_value(saved);
         assert_eq!(event.signaled_value(), saved);
         assert_eq!(on_semaphore(&device, &event), 0);
 

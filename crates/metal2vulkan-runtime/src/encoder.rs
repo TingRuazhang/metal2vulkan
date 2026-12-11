@@ -1,5 +1,7 @@
 //! Compute command encoders: their binding state, their dispatches, and where barriers go.
 
+mod read_stage;
+
 use crate::alias::Placement;
 use crate::arena;
 use crate::bound::{Descriptor, NULL};
@@ -1639,6 +1641,13 @@ impl ComputeCommandEncoder {
             wrote
         };
         self.wrote |= wrote;
+        // Keep Metal's original slots for validation, hazards, and all later dispatches.
+        // Only a proven descriptor-only read of this direct dispatch can be redirected.
+        let staged = if direct.is_some() && self.serial && read_stage::enabled() {
+            read_stage::prepare(recording(&mut self.building), core, kernel, &accesses)?
+        } else {
+            None
+        };
         let region = |base, threads, ragged| {
             match ragged {
                 true => nonuniform_region_bytes(base, threads, nominal),
@@ -1688,6 +1697,9 @@ impl ComputeCommandEncoder {
                                 ids,
                                 regions,
                             );
+                            if let Some((index, descriptor)) = staged {
+                                self.parameters.views[index] = descriptor;
+                            }
                             let building = recording(&mut self.building);
                             // The piece reuses the slots the commands before it may have used:
                             // all but the first in a block the dispatch took new, which nothing

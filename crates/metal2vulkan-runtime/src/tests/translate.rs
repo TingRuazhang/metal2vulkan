@@ -4399,6 +4399,47 @@ define void @nil_read_kernel(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %t
         });
     }
 
+    /// The read-staging probe uses two disjoint regions of the same Shared input. Mutating
+    /// both regions between completed submissions checks that a private copy never goes
+    /// stale. A nonzero binding and an alias exercise the original path's fallbacks.
+    #[test]
+    fn shared_read_staging_sees_cpu_updates_and_handles_aliases() {
+        let bitcode = metal2vulkan_devtools::llvm_assemble_text(NIL_READ)
+            .expect("an llvm-as for the experimental GPU test");
+        let library = Library::from_air(&bitcode).expect("the library");
+        let function = FunctionDescriptor::new(library.function("nil_read_kernel").unwrap());
+        let descriptor = ComputePipelineDescriptor::new(StageSource::Function(function));
+        each_device("read_staging", |name, _, device| {
+            let state = state(name, &device, &descriptor);
+            // Reims places the Shared slices of distinct buffers in a common slab. Include
+            // two views with independent resource IDs that overlap inside that same heap.
+            let buffers = Buffers::new(&device, 2 << 20);
+            let heap = crate::HeapRange { block: buffers.block.id, offset: 0, len: 2 << 20 };
+            let input = device.new_heap_buffer(heap, 256, 1 << 20).expect("heap input");
+            let separate = device.new_heap_buffer(heap, 256 + (1 << 20), 512).expect("output");
+            let shared_view = device.new_heap_buffer(heap, 256, 512).expect("overlap");
+            let queue = device.new_command_queue(4).expect("queue");
+            for (turn, at, alias) in [(1u32, 0u64, false), (2, 0, false),
+                                      (3, 256, false), (4, 0, true)] {
+                let output = if alias { &shared_view } else { &separate };
+                let expected: Vec<_> = (0..128).map(|i| turn * 1000 + i).collect();
+                write(&input, at, &le_bytes(&expected[..64]));
+                write(&input, at + 16320 * 4, &le_bytes(&expected[64..]));
+                let cb = queue.command_buffer().expect("command buffer");
+                let mut enc = cb.compute_command_encoder(DispatchType::Serial).expect("encoder");
+                enc.set_compute_pipeline_state(&state).expect("pipeline");
+                enc.set_buffer(Some(&input), at, 0).expect("input");
+                enc.set_buffer(Some(output), 0, 1).expect("output");
+                enc.dispatch_threadgroups([1, 1, 1], [64, 1, 1]).expect("dispatch");
+                enc.end_encoding();
+                cb.commit().expect("commit");
+                finished(name, &cb);
+                assert_eq!(cb.error(), None);
+                assert_eq!(words(output, 0, 128), expected, "{name} turn {turn}");
+            }
+        });
+    }
+
     /// `engine/kernel_stage_in`'s `stage_in_region_short`, which reads the stage-in region
     /// (`[[grid_origin]]` and `[[grid_size]]` as `ushort2`s, with no `[[stage_in]]`), stores at
     /// each thread `(origin.xy, size.xy)` of the region the encoder set before its dispatch: two
