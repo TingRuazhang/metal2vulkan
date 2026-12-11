@@ -273,7 +273,15 @@ impl BlitCommandEncoder {
         }
         let overs = [
             (Reached::Texture(source.object()), Access::Read),
-            (Reached::Texture(destination.object()), Access::ReadWrite),
+            // Never treat a copy within one image as an independent overwrite.
+            (
+                if same {
+                    Reached::Texture(destination.object())
+                } else {
+                    Reached::blit_destination(destination.object(), &copy.to, copy.aspect)
+                },
+                Access::ReadWrite,
+            ),
         ];
         building.overs_before(overs, false)?;
         let command = building.ordered_command()?;
@@ -860,7 +868,17 @@ impl BlitCommandEncoder {
         }
         let overs = match into_image {
             true => [
-                (Reached::Texture(texture.object()), Access::ReadWrite),
+                (
+                    match copies {
+                        [copy] => Reached::blit_destination(
+                            texture.object(),
+                            &copy.placed,
+                            copy.unit.aspect,
+                        ),
+                        _ => Reached::Texture(texture.object()),
+                    },
+                    Access::ReadWrite,
+                ),
                 (Reached::Buffer(buffer.span()), Access::Read),
             ],
             false => [

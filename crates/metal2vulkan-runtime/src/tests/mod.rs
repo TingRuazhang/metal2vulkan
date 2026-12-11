@@ -131,6 +131,8 @@ mod over;
 mod over_aliases;
 mod over_causes;
 mod over_reads;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod overwrite;
 mod pass;
 mod patch;
 mod pixel_format_info;

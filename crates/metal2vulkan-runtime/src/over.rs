@@ -13,7 +13,9 @@
 //! - **In, once a submission.** The upload that leads a submission copies the bytes into the
 //!   image of every such texture a segment of the submission uses before any command of the
 //!   segment wrote the buffer (the segment leans on the leading copy), all between one pair of
-//!   barriers. Metal reads Shared
+//!   barriers. A first use that completely replaces a copied host-memory colour image
+//!   needs no old texels. The segment still tracks the write and owes its copy back.
+//!   Metal reads Shared
 //!   memory when the command buffer executes; every member of a group was committed before the
 //!   group was submitted and none has been seen complete, so a CPU write between two members'
 //!   commits races an uncompleted command buffer, and Metal does not define which bytes it sees;
@@ -113,6 +115,10 @@ impl Written {
 pub(crate) enum Reached<'a> {
     /// A texture: one in place over a buffer reaches the buffer.
     Texture(&'a Arc<TextureInner>),
+    /// A colour clear or copy starting at (0, 0) in level and layer zero, with
+    /// the validated width and height. Only the backing copy knows whether that
+    /// range replaces every texel. No general shader write carries this proof.
+    Replace(&'a Arc<TextureInner>, [u32; 2]),
     /// A buffer, by the bytes of memory it lies in
     /// ([`BufferObject::span`](crate::buffer::BufferObject::span)).
     Buffer(Span),
@@ -157,6 +163,29 @@ pub(crate) struct Overs {
     ahead: usize,
 }
 
+impl<'a> Reached<'a> {
+    /// Use the checked destination, including clipping and the image's actual
+    /// level and layer. A multi-region transfer must preserve the gaps between
+    /// its regions, so only a single region may call this helper.
+    pub(crate) fn blit_destination(
+        texture: &'a Arc<TextureInner>,
+        placed: &crate::texture::Placed,
+        aspect: vk::ImageAspectFlags,
+    ) -> Self {
+        let [width, height, depth] = placed.size;
+        if aspect == vk::ImageAspectFlags::COLOR
+            && placed.level == 0
+            && placed.layer == 0
+            && placed.origin == [0; 3]
+            && depth == 1
+        {
+            Self::Replace(texture, [width, height])
+        } else {
+            Self::Texture(texture)
+        }
+    }
+}
+
 /// A texture over a buffer in an image of its own that a segment used.
 struct Used {
     /// The texture's id, which its views share.
@@ -164,8 +193,8 @@ struct Used {
     /// The copy between its buffer and its image, with the memory its texels lie in
     /// ([`OverCopy::memory`]).
     copy: OverCopy,
-    /// Its first use in the segment came before any write of the buffer in it: the image holds
-    /// the bytes of the submission's leading copy.
+    /// Its first use needs the submission's leading copy. A full replacement
+    /// keeps the same alias tracking but never consumes the old host bytes.
     leans: bool,
     /// A command wrote memory its texels lie in, or another such texture's image over bytes this
     /// one holds, after the image last took its bytes.
@@ -236,10 +265,14 @@ impl Overs {
         let mut copies = Copies::default();
         for (reached, _) in reached {
             let spans = match reached {
-                Reached::Texture(texture) => {
+                Reached::Texture(texture) | Reached::Replace(texture, _) => {
+                    let replace = match reached {
+                        Reached::Replace(_, size) if texture.plane_texture().is_none() => Some(size),
+                        _ => None,
+                    };
                     [Some(texture), texture.plane_texture()].map(|plane| {
                         let plane = plane?;
-                        match self.uses(plane, &mut copies) {
+                        match self.uses(plane, &mut copies, replace) {
                             true => None,
                             false => plane.in_place_span(),
                         }
@@ -266,7 +299,12 @@ impl Overs {
     /// wrote since they last went back, then its copy in where its image is stale, or, at its
     /// first use in the segment, where a command of the segment wrote memory its texels lie in;
     /// false for any other texture.
-    fn uses(&mut self, texture: &Arc<TextureInner>, copies: &mut Copies) -> bool {
+    fn uses(
+        &mut self,
+        texture: &Arc<TextureInner>,
+        copies: &mut Copies,
+        replace: Option<[u32; 2]>,
+    ) -> bool {
         if !texture.copied_shared() {
             return false;
         }
@@ -303,11 +341,20 @@ impl Overs {
         if wrote {
             copies.into.push(copy);
         }
+        // Only the leading host upload can be redundant. A stale image, a
+        // previous write, or overlapping bytes still take the normal path above.
+        // Comparing with the backing extent also rules out a smaller view.
+        // Preserve pitch padding by retaining the exact same copy-back regions.
+        let replaces = replace == Some([copy.kind.width, copy.kind.height])
+            && copy.kind.cause == crate::counters::OverCause::HostMemory
+            && copy.aspects == vk::ImageAspectFlags::COLOR
+            && copy.shared
+            && !copy.exported;
         self.under.insert(copy.memory.block);
         self.used.push(Used {
             texture: id,
             copy,
-            leans: !wrote,
+            leans: !wrote && !replaces,
             image_stale: false,
             buffer_stale: false,
         });
@@ -344,7 +391,7 @@ impl Overs {
                 continue;
             }
             let span = match reached {
-                Reached::Texture(texture) => {
+                Reached::Texture(texture) | Reached::Replace(texture, _) => {
                     let id = texture.id();
                     if texture.copied_shared() {
                         if let Some(at) = self.used.iter().rposition(|used| used.texture == id) {

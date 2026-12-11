@@ -1199,14 +1199,32 @@ fn begin(
             .flatten()
     };
     let overs = || {
-        (pass.targets().map(|t| &t.texture))
-            .chain(resolves().map(|r| &r.texture))
-            .map(|texture| {
-                (
-                    Reached::Texture(TextureObject::object(texture)),
-                    Access::ReadWrite,
-                )
-            })
+        // A clear of a sole colour attachment replaces its old contents only
+        // inside the checked render area. Keep loads, resolves, stand-ins and
+        // multi-plane or multi-target passes on their original path.
+        let targets = pass.targets().map(|t| {
+            let texture = TextureObject::object(&t.texture);
+            let target = if t.load == vk::AttachmentLoadOp::CLEAR
+                && t.store == vk::AttachmentStoreOp::STORE
+                && t.attachment.aspects == vk::ImageAspectFlags::COLOR
+                && t.attachment.level == 0
+                && t.attachment.layer == 0
+                && t.attachment.layers == 1
+                && t.attachment.extent == pass.area
+                && t.stand_in.is_none()
+                && pass.colors.len() == 1
+                && pass.planes.is_empty()
+                && !pass.resolving
+            {
+                Reached::Replace(texture, pass.area)
+            } else {
+                Reached::Texture(texture)
+            };
+            (target, Access::ReadWrite)
+        });
+        targets.chain(resolves().map(|r| {
+            (Reached::Texture(TextureObject::object(&r.texture)), Access::ReadWrite)
+        }))
     };
     // Each attachment's texture, and its view, which the texture evicts only once no command
     // buffer keeps it. A stencil target that `targets` skips shares the depth target's view.
