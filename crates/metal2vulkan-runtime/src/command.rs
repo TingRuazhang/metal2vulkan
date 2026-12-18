@@ -298,6 +298,9 @@ impl Owed {
 /// What a command buffer records until its commit; an open encoder holds it.
 pub(crate) struct Building {
     pub(crate) device: Device,
+    /// The optional read-staging experiment's private bytes. The GPU list keeps a second
+    /// reference until completion, even after the command buffer hands off its recording.
+    pub(crate) read_scratch: Option<Arc<Block>>,
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) buffer_lends: usize,
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -650,6 +653,7 @@ impl CommandBuffer {
                     finished: false,
                     scheduled_ran: false,
                     building: Some(Box::new(Building {
+                        read_scratch: None,
                         device,
                         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                         buffer_lends: 0,

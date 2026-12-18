@@ -710,6 +710,21 @@ pub(crate) trait BufferObject {
         inner.copy.is_none() && inner.block.memory.class == MemoryClass::Shared
     }
 
+    /// The guest suballocates Shared buffers from slabs represented here as Metal heaps.
+    /// A heap ID alone does not imply overlap. Check each buffer's block and byte span in
+    /// the caller, after the original heap/texture dependencies have been recorded.
+    fn ordinary_pool_buffer(&self) -> bool {
+        let inner = self.object();
+        inner.copy.is_none() && inner.block.memory.own.is_none()
+    }
+
+    /// Host-pointer imports can describe system RAM directly. Only compare the CPU
+    /// mappings of these buffers when the device actually reads those same bytes.
+    fn staging_host_import(&self) -> bool {
+        let inner = self.object();
+        self.is_shared() && inner.block.memory.imported() && inner.contents.is_some()
+    }
+
     /// Its textures over its device copy in images of their own, where it is a Managed buffer
     /// with a device copy and has one (`crate::over::ManagedOvers`).
     fn managed_overs(&self) -> Option<&ManagedOvers> {

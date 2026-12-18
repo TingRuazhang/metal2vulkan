@@ -529,12 +529,33 @@ pub(crate) enum Partial {
 
 /// One translated module of a state, its interface, and the `VkPipeline`s made of it so far.
 pub(crate) struct Kernel {
+    staging_digest: std::sync::OnceLock<String>,
     code: Code,
     /// The module's entry point.
     entry: CString,
     pub(crate) interface: Interface,
     /// The `VkPipeline`s made so far, by their specialization.
     variants: Variants,
+}
+
+impl Kernel {
+    /// A diagnostic name for an opt-in experiment. A digest includes every instruction of
+    /// this lowered module, so separate implementations with the same entry name stay distinct.
+    pub(crate) fn staging_digest(&self) -> &str {
+        use sha2::{Digest, Sha256};
+        self.staging_digest.get_or_init(|| {
+            let mut digest = Sha256::new();
+            for word in self.code.words() {
+                digest.update(word.to_le_bytes());
+            }
+            use std::fmt::Write as _;
+            let mut text = String::with_capacity(64);
+            for byte in digest.finalize() {
+                write!(text, "{byte:02x}").expect("writing to String");
+            }
+            text
+        })
+    }
 }
 
 /// What a kernel's `VkPipeline`s are created from.
@@ -2828,6 +2849,7 @@ impl ComputePipelineState {
     ) -> Result<ComputePipelineState, Error> {
         let core = Arc::clone(device.core());
         let whole = Kernel {
+            staging_digest: Default::default(),
             code: Code::Module(words.into()),
             entry: c"main".to_owned(),
             interface,
@@ -3183,6 +3205,7 @@ impl Kernel {
             None => Code::Module(stage.spirv),
         };
         Ok(Kernel {
+            staging_digest: Default::default(),
             code,
             entry,
             interface,

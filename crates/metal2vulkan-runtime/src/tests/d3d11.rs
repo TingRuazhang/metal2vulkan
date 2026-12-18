@@ -1545,6 +1545,7 @@ mod on_device {
             let Some(library) = library() else {
                 return;
             };
+            use crate::tests::labels::Label;
             each_device(Label::RealSizeD3d11, |name, _, device| {
                 let luid = luid(&device).unwrap_or_else(|| panic!("{name}: no valid LUID"));
                 let d3d = D3d::on_luid(luid)

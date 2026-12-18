@@ -162,6 +162,8 @@ mod over_aliases;
 mod over_attachment_backs;
 mod over_causes;
 mod over_reads;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod overwrite;
 mod pass;
 mod pass_counts;
 mod patch;
